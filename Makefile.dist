@@ -125,7 +125,7 @@ library: lib/libraw.a lib/libraw_r.a
 
 all_samples: bin/raw-identify bin/simple_dcraw  bin/dcraw_emu bin/dcraw_half bin/half_mt bin/mem_image \
              bin/unprocessed_raw bin/4channels bin/multirender_test bin/postprocessing_benchmark \
-	     bin/rawtextdump
+	     bin/rawtextdump bin/arw_fix
 
 install: library
 	@if [ -d /usr/local/include ] ; then cp -R libraw /usr/local/include/ ; else echo 'no /usr/local/include' ; fi
@@ -174,6 +174,10 @@ bin/half_mt: lib/libraw_r.a object/half_mt.o
 
 bin/dcraw_emu: lib/libraw.a samples/dcraw_emu.cpp
 	${CXX} -DLIBRAW_NOTHREADS  ${CFLAGS} -o bin/dcraw_emu samples/dcraw_emu.cpp -L./lib -lraw  -lm  ${LDADD}
+
+# arw_fix: standalone tool, no LibRaw dependency (fixes exiftool-damaged ARW Compression tag)
+bin/arw_fix: tools/arw_fix.cpp
+	${CXX} ${CFLAGS} -o bin/arw_fix tools/arw_fix.cpp
 
 #objects
 

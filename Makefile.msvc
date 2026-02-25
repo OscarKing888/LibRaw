@@ -27,7 +27,7 @@
 SAMPLES=bin\raw-identify.exe bin\simple_dcraw.exe  bin\dcraw_emu.exe bin\dcraw_half.exe \
         bin\half_mt.exe bin\mem_image.exe bin\unprocessed_raw.exe bin\4channels.exe \
         bin\multirender_test.exe bin\postprocessing_benchmark.exe bin\openbayer_sample.exe \
-	bin\rawtextdump.exe
+	bin\rawtextdump.exe bin\arw_fix.exe
 
 LIBSTATIC=lib\libraw_static.lib
 DLL=bin\libraw.dll
@@ -160,6 +160,10 @@ bin\dcraw_half.exe: $(LINKLIB) samples\dcraw_half.c
 
 bin\half_mt.exe: $(LINKLIB) samples\half_mt_win32.c
 	$(CC) $(COPT) $(CFLAGS2) /Fe"bin\\half_mt.exe" /Fo"object\\" samples\half_mt_win32.c $(LINKLIB)
+
+# arw_fix: standalone tool, no LibRaw (fixes exiftool-damaged ARW Compression tag)
+bin\arw_fix.exe: tools\arw_fix.cpp
+	$(CC) $(COPT) $(CFLAGS2) /Fe"bin\\arw_fix.exe" tools\arw_fix.cpp
 
 # DLL build
 
