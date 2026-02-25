@@ -1,3 +1,11 @@
+# Fix ARW damaged by exiftool
+Usage:
+    bin\arw_fix_auto.bat folder/path/to/proc/*.arw
+    
+Src:
+tools\arw_fix.cpp
+
+
 # LibRaw
 ## Library for reading and processing of RAW digicam images
 
