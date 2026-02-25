@@ -48,6 +48,7 @@ static const uint16_t BAD_COMPRESSION     = 7;
 
 #define MAX_TIFF_TAGS 2048
 #define MAX_TIFF_IFDS 512
+#define MAX_SEG_ARRAY_VALUES 4096
 
 typedef struct {
   int   ifd_index;
@@ -294,6 +295,73 @@ static int get_ascii_tag_value(const unsigned char *buf, size_t buf_size,
   return 0;
 }
 
+static int read_tag_u32_array(const unsigned char *buf, size_t buf_size,
+                              const tiff_tag_t *tag, int little_endian,
+                              uint32_t *out_vals, uint32_t max_vals)
+{
+  if (!tag || !out_vals || tag->count == 0 || tag->count > max_vals)
+    return -1;
+
+  if (tag->count == 1) {
+    out_vals[0] = tag->value;
+    return 0;
+  }
+
+  if (!(tag->type == TIFF_TYPE_LONG || tag->type == TIFF_TYPE_SHORT))
+    return -1;
+
+  {
+    size_t base = (size_t)tag->value;
+    size_t elem_sz = (tag->type == TIFF_TYPE_SHORT) ? 2u : 4u;
+    size_t need = (size_t)tag->count * elem_sz;
+    if (base + need > buf_size)
+      return -1;
+    for (uint32_t i = 0; i < tag->count; i++) {
+      size_t off = base + (size_t)i * elem_sz;
+      out_vals[i] = (tag->type == TIFF_TYPE_SHORT) ? (uint32_t)get16(buf + off, little_endian)
+                                                   : get32(buf + off, little_endian);
+    }
+  }
+  return 0;
+}
+
+static int write_tag_u32_array(unsigned char *buf, size_t buf_size,
+                               const tiff_tag_t *tag, int little_endian,
+                               const uint32_t *vals)
+{
+  if (!tag || !vals || tag->count == 0)
+    return -1;
+
+  if (tag->count == 1) {
+    if (tag->value_offset + 4 > buf_size)
+      return -1;
+    put32(buf + tag->value_offset, vals[0], little_endian);
+    return 0;
+  }
+
+  if (!(tag->type == TIFF_TYPE_LONG || tag->type == TIFF_TYPE_SHORT))
+    return -1;
+
+  {
+    size_t base = (size_t)tag->value;
+    size_t elem_sz = (tag->type == TIFF_TYPE_SHORT) ? 2u : 4u;
+    size_t need = (size_t)tag->count * elem_sz;
+    if (base + need > buf_size)
+      return -1;
+    for (uint32_t i = 0; i < tag->count; i++) {
+      size_t off = base + (size_t)i * elem_sz;
+      if (tag->type == TIFF_TYPE_SHORT) {
+        if (vals[i] > 0xFFFFu)
+          return -1;
+        put16(buf + off, (uint16_t)vals[i], little_endian);
+      } else {
+        put32(buf + off, vals[i], little_endian);
+      }
+    }
+  }
+  return 0;
+}
+
 static restore_profile_t restore_profile_from_model(const char *model)
 {
   if (!model || !*model)
@@ -421,6 +489,77 @@ static int patch_rawlike_compression_tags(unsigned char *buf, size_t buf_size,
   return patched;
 }
 
+/* Some Sony files (notably ILCE-1M2/A12 samples) expose RAW both as a contiguous strip payload
+ * and as tile offset/bytecount arrays in the same IFD. Sony viewers may use the tile arrays.
+ * After relocating/copying the strip payload, remap tile offsets to the new strip destination
+ * when all tiles fall inside the selected bad strip range. */
+static int remap_tile_arrays_from_strip_mapping(unsigned char *out_buf, size_t out_size,
+                                                const unsigned char *bad_buf, size_t bad_size,
+                                                const tiff_tag_t *good_tags, int good_num,
+                                                const tiff_tag_t *bad_tags, int bad_num,
+                                                const image_segment_t *good_raw,
+                                                const image_segment_t *bad_raw,
+                                                size_t raw_dst_off,
+                                                int little_endian)
+{
+  const tiff_tag_t *g_toff, *g_tcnt, *b_toff, *b_tcnt;
+  uint32_t count;
+  uint32_t bad_offs[MAX_SEG_ARRAY_VALUES];
+  uint32_t bad_lens[MAX_SEG_ARRAY_VALUES];
+  uint32_t out_offs[MAX_SEG_ARRAY_VALUES];
+  uint32_t out_lens[MAX_SEG_ARRAY_VALUES];
+
+  if (!good_raw || !bad_raw || !good_raw->found || !bad_raw->found)
+    return 0;
+  if (good_raw->offset_tag != TIFF_TAG_STRIP_OFFSETS || bad_raw->offset_tag != TIFF_TAG_STRIP_OFFSETS)
+    return 0;
+
+  g_toff = find_tag_entry(good_tags, good_num, good_raw->ifd_index, (uint16_t)TIFF_TAG_TILE_OFFSETS);
+  g_tcnt = find_tag_entry(good_tags, good_num, good_raw->ifd_index, (uint16_t)TIFF_TAG_TILE_BYTE_COUNTS);
+  b_toff = find_tag_entry(bad_tags, bad_num, bad_raw->ifd_index, (uint16_t)TIFF_TAG_TILE_OFFSETS);
+  b_tcnt = find_tag_entry(bad_tags, bad_num, bad_raw->ifd_index, (uint16_t)TIFF_TAG_TILE_BYTE_COUNTS);
+  if (!g_toff || !g_tcnt || !b_toff || !b_tcnt)
+    return 0;
+  if (g_toff->count == 0 || g_toff->count != g_tcnt->count ||
+      b_toff->count != b_tcnt->count || g_toff->count != b_toff->count)
+    return 0;
+  if (g_toff->count == 1)
+    return 0; /* single-segment already handled by main path */
+  if (g_toff->count > MAX_SEG_ARRAY_VALUES)
+    return -1;
+
+  count = g_toff->count;
+  if (read_tag_u32_array(bad_buf, bad_size, b_toff, little_endian, bad_offs, count) != 0 ||
+      read_tag_u32_array(bad_buf, bad_size, b_tcnt, little_endian, bad_lens, count) != 0)
+    return -1;
+
+  {
+    size_t bad_raw_start = (size_t)bad_raw->offset;
+    size_t bad_raw_end = bad_raw_start + (size_t)bad_raw->length;
+    for (uint32_t i = 0; i < count; i++) {
+      size_t seg_off = (size_t)bad_offs[i];
+      size_t seg_len = (size_t)bad_lens[i];
+      if (seg_len == 0) {
+        out_offs[i] = (uint32_t)raw_dst_off;
+        out_lens[i] = 0;
+        continue;
+      }
+      if (seg_off < bad_raw_start || seg_off + seg_len > bad_raw_end)
+        return 0; /* not mappable from selected strip payload; leave template arrays untouched */
+      if (raw_dst_off + (seg_off - bad_raw_start) > 0xFFFFFFFFu)
+        return -1;
+      out_offs[i] = (uint32_t)(raw_dst_off + (seg_off - bad_raw_start));
+      out_lens[i] = bad_lens[i];
+    }
+  }
+
+  if (write_tag_u32_array(out_buf, out_size, g_toff, little_endian, out_offs) != 0 ||
+      write_tag_u32_array(out_buf, out_size, g_tcnt, little_endian, out_lens) != 0)
+    return -1;
+
+  return (int)count;
+}
+
 /* Preview is expected in IFD0 as JPEGInterchangeFormat/Length for Sony ARW. */
 static int find_preview_segment(const tiff_tag_t *tags, int num, image_segment_t *out_seg)
 {
@@ -527,6 +666,7 @@ static int restore_layout(const unsigned char *good_buf, size_t good_size,
   uint32_t good_raw_photo, bad_raw_photo, good_raw_spp, bad_raw_spp;
   int patched_selected_raw_compression = 0;
   int patched_rawlike_compressions = 0;
+  int remapped_tile_entries = 0;
   restore_profile_t good_profile, bad_profile, active_profile;
   char good_model[64], bad_model[64];
 
@@ -657,6 +797,17 @@ static int restore_layout(const unsigned char *good_buf, size_t good_size,
     }
   }
   patched_rawlike_compressions = patch_rawlike_compression_tags(out, total, good_tags, good_num, good_little_endian);
+  remapped_tile_entries = remap_tile_arrays_from_strip_mapping(out, total,
+                                                              bad_buf, bad_size,
+                                                              good_tags, good_num,
+                                                              bad_tags, bad_num,
+                                                              &good_raw, &bad_raw,
+                                                              raw_dst_off,
+                                                              good_little_endian);
+  if (remapped_tile_entries < 0) {
+    free(out);
+    return -1;
+  }
 
   if (g_verbose) {
     fprintf(stderr,
@@ -685,6 +836,9 @@ static int restore_layout(const unsigned char *good_buf, size_t good_size,
     if (patched_rawlike_compressions > 0)
       fprintf(stderr, "  Patched %d additional raw-like Compression tag(s) 7 -> 32767\n",
               patched_rawlike_compressions);
+    if (remapped_tile_entries > 0)
+      fprintf(stderr, "  Remapped %d tile offset/count entries from selected strip RAW mapping\n",
+              remapped_tile_entries);
     if (!same_segment(&good_raw, &bad_raw)) {
       fprintf(stderr,
               "  Note: template RAW segment tags/IFD differ from bad file (template IFD%d %u/%u, bad IFD%d %u/%u)\n",
